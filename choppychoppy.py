@@ -33,7 +33,7 @@ it is tinted red in the right pane and thumbnails, and hidden from the left colu
 On a page that is already discarded the button reads Restore source page and
 bringing it back is the same key; on a chopped (green/red) page it is greyed out.
 
-Whitespace compression (the slider on the second toolbar row, 0-100%, default
+Whitespace compression (the slider near the end of the toolbar, 0-100%, default
 0) squeezes the blank stripes out of a chop, e.g. the double spacing of a typed
 essay. When Enter is pressed every horizontal row of pixels in the source
 slice is checked: a row with no pixel darker than the Whitespace tolerance
@@ -52,6 +52,9 @@ Add annotation asks for a caption and puts it, in 18pt text in a grey box, just
 under the selected region of the destination page (and under anything pasted
 there). Clear page annotations removes the destination page's captions (so do
 Undo, Reset destination page and Reset all pages).
+
+Shift+Enter (or the Australian Chop button) chops the same way but pastes the piece turned round 180 degrees
+(if it doesn't all fit, it is still the bottom of the pasted piece that is cut off).
 
 Enter (or the Chop button) "chops" the source slice: a picture of it flies
 across to its landing place (a quarter of a second, during which input is
@@ -119,9 +122,10 @@ import pymupdf
 from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPoint, QPointF, QPropertyAnimation, QRect,
                             QRectF, QSize, Qt, QTimer, Signal)
 from PySide6.QtGui import (QAction, QColor, QFont, QFontMetricsF, QIcon, QImage, QKeySequence,
-                           QPainter, QPen, QPixmap, QPolygonF, QShortcut)
+                           QPainter, QPen, QPixmap, QPolygonF, QShortcut, QTransform)
 from PySide6.QtWidgets import (
     QApplication,
+    QLayoutItem,
     QSlider,
     QFileDialog,
     QFrame,
@@ -135,7 +139,8 @@ from PySide6.QtWidgets import (
     QProgressDialog,
     QMainWindow,
     QSizePolicy,
-    QToolBar,
+    QLayout,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -421,13 +426,19 @@ class Placement(NamedTuple):
     dst_page: int
     dst_rect: tuple[float, float, float, float]
     src_flip: bool = False   # the source page was flipped 180 degrees: paste the piece turned over
+    rotated: bool = False    # chopped with Shift+Enter: paste it turned 180 degrees (on top of any src_flip)
+
+    @property
+    def turned(self) -> bool:
+        """Whether the piece is pasted upside down relative to the source page's own orientation."""
+        return self.src_flip != self.rotated
 
 
 def plan_chop(sizes: list[tuple[float, float]],
               src_start: tuple[int, float], src_end: tuple[int, float],
               dst_start: tuple[int, float], flip: bool = False,
               blank: list[tuple[float, float]] = (), squeeze: float = 0.0,
-              ) -> tuple[Placement, tuple[Placement, ...]] | None:
+              rotate: bool = False) -> tuple[Placement, tuple[Placement, ...]] | None:
     """Work out how a source slice lands on the destination page.
 
     A slice always lies within one page: from `src_start` to `src_end` (page,
@@ -441,6 +452,10 @@ def plan_chop(sizes: list[tuple[float, float]],
     `blank` lists runs of empty rows in the slice (points, as displayed); each is
     shortened by the fraction `squeeze` (taken out of its middle), so the piece
     is pasted as several strips laid end to end.
+
+    With `rotate` the piece is pasted turned round 180 degrees: the bottom of
+    the slice goes at the top, and if the piece doesn't all fit it is still the
+    bottom of what's pasted (the top of the slice) that is cut off.
 
     Returns (the whole chop, its strips), or None if nothing would be pasted.
     The whole chop spans the source rows used and the destination area filled;
@@ -469,13 +484,13 @@ def plan_chop(sizes: list[tuple[float, float]],
         kept.append((y, y1))
     # Lay them end to end from dst_start, cut off at the bottom of the page.
     room = (dh - d_y) / s
-    pieces: list[tuple[float, float, float]] = []   # (source top, source bottom, offset)
+    pieces: list[tuple[float, float, float]] = []   # (source top, source bottom, offset), in paste order
     used = 0.0
-    for a, b in kept:
+    for a, b in (reversed(kept) if rotate else kept):
         take = min(b - a, room - used)
         if take <= 0.01:
             break
-        pieces.append((a, a + take, used))
+        pieces.append((b - take, b, used) if rotate else (a, a + take, used))
         used += take
     if used <= 0.5:
         return None
@@ -485,9 +500,9 @@ def plan_chop(sizes: list[tuple[float, float]],
         # page's own orientation.
         own = (sh - b, sh - a) if flip else (a, b)
         return Placement(p, (0.0, own[0], sw, own[1]), d_page,
-                         (0.0, d_y + offset * s, dw, d_y + (offset + b - a) * s), flip)
+                         (0.0, d_y + offset * s, dw, d_y + (offset + b - a) * s), flip, rotate)
 
-    whole = placement(pieces[0][0], pieces[-1][1], 0.0)
+    whole = placement(min(pc[0] for pc in pieces), max(pc[1] for pc in pieces), 0.0)
     whole = whole._replace(dst_rect=(0.0, d_y, dw, d_y + used * s))
     strips = tuple(placement(*piece) for piece in pieces) if len(pieces) > 1 else ()
     return whole, strips
@@ -588,7 +603,7 @@ class ClipOverlay:
         # With strips, only these source rows (page's own orientation, top to
         # bottom) are shown, stacked; turned over as a whole if flipped.
         self.rows = tuple(sorted((st.src_rect[1], st.src_rect[3]) for st in strips)) or None
-        self.flip = placement.src_flip
+        self.flip = placement.turned
         self.dst_page = placement.dst_page
         x0, y0, x1, y1 = placement.dst_rect
         self.dst = QRectF(x0, y0, x1 - x0, y1 - y0)
@@ -1658,7 +1673,16 @@ class DocumentWidget(QWidget):
         planned = plan_chop(self._page_sizes, src[0], src[1], dst[0], flip=src[0][0] in self.flipped)
         return planned[0] if planned and self._chop_fits(planned[0]) else None
 
-    def _squeezed_chop(self, squeeze: float, tolerance: float) -> tuple[Placement, tuple[Placement, ...]] | None:
+    def _rotated_chop(self) -> Placement | None:
+        """The plain chop, but pasted turned round (Shift+Enter), or None if not allowed."""
+        src, dst = self.right_view.slice_range(), self.left_view.slice_range()
+        if not (src and dst) or src[0][0] == dst[0][0]:
+            return None
+        planned = plan_chop(self._page_sizes, src[0], src[1], dst[0], flip=src[0][0] in self.flipped, rotate=True)
+        return planned[0] if planned and self._chop_fits(planned[0]) else None
+
+    def _squeezed_chop(self, squeeze: float, tolerance: float,
+                       rotate: bool = False) -> tuple[Placement, tuple[Placement, ...]] | None:
         """The chop with the source slice's whitespace squeezed out (see plan_chop),
         or None if that isn't possible or allowed."""
         src, dst = self.right_view.slice_range(), self.left_view.slice_range()
@@ -1678,7 +1702,7 @@ class DocumentWidget(QWidget):
             return None
         if flip:   # measured on the page's own orientation; plan_chop wants them as displayed
             blank = [(sh - b, sh - a) for a, b in blank]
-        planned = plan_chop(self._page_sizes, src[0], src[1], dst[0], flip, blank, squeeze)
+        planned = plan_chop(self._page_sizes, src[0], src[1], dst[0], flip, blank, squeeze, rotate)
         return planned if planned and self._chop_fits(planned[0]) else None
 
     def _chop_fits(self, new: Placement) -> bool:
@@ -1739,26 +1763,37 @@ class DocumentWidget(QWidget):
         self.left_view.remove_overlay(chop_id)
         self.left_thumbs.remove_overlay(chop_id)
 
-    def chop(self, animate: bool = True, squeeze: float = 0.0, tolerance: float = 0.1) -> None:
+    def chop(self, animate: bool = True, squeeze: float = 0.0, tolerance: float = 0.1,
+             rotate: bool = False) -> None:
         """Copy the source slice onto the destination at its target position, and
         exclude the page it was taken from. The piece flies across first (input
         is frozen for the quarter of a second that takes).
 
         `squeeze` (0-1) shortens each run of empty rows of pixels in the slice by
         that fraction; `tolerance` (0-0.5) is how dark a pixel may be and still
-        count as empty."""
+        count as empty. With `rotate` (Shift+Enter) the piece is pasted turned
+        round 180 degrees."""
         if self._frozen:
             return
         placement = self._planned_chop()
         if placement is None:
             return
+        if rotate:
+            # (Only differs from the plain chop when it doesn't all fit: then
+            # different source rows are used, which might not be allowed.)
+            placement = self._rotated_chop()
+            if placement is None:
+                return
         strips: tuple[Placement, ...] = ()
         if squeeze > 0:
             # (If squeezing makes it reach something the plain chop wouldn't, it isn't squeezed.)
-            squeezed = self._squeezed_chop(squeeze, tolerance)
+            squeezed = self._squeezed_chop(squeeze, tolerance, rotate)
             if squeezed is not None:
                 placement, strips = squeezed
         rects = self._flight_rects(placement) if animate else None
+        if rects is not None and rotate:   # the flying picture turns round too
+            pixmap, start, end = rects
+            rects = (pixmap.transformed(QTransform().rotate(180)), start, end)
         if rects is None:
             self._apply_chop(placement, strips)
         else:
@@ -2080,6 +2115,7 @@ class DocumentWidget(QWidget):
                  "src_page": c.placement.src_page, "src_rect": list(c.placement.src_rect),
                  "dst_page": c.placement.dst_page, "dst_rect": list(c.placement.dst_rect),
                  "src_flip": c.placement.src_flip,
+                 "rotated": c.placement.rotated,   # pasted turned round (Shift+Enter)
                  # the pieces actually pasted, when whitespace was squeezed out
                  "strips": [{"src_rect": list(st.src_rect), "dst_rect": list(st.dst_rect)} for st in c.strips]}
                 for c in self.chops
@@ -2109,7 +2145,7 @@ class DocumentWidget(QWidget):
             for c in state["chops"]:
                 pl = Placement(int(c["src_page"]), tuple(map(float, c["src_rect"])),
                                int(c["dst_page"]), tuple(map(float, c["dst_rect"])),
-                               bool(c.get("src_flip", False)))
+                               bool(c.get("src_flip", False)), bool(c.get("rotated", False)))
                 if not (0 <= pl.src_page < n and 0 <= pl.dst_page < n):
                     raise ValueError("page out of range")
                 strips = tuple(pl._replace(src_rect=tuple(map(float, st["src_rect"])),
@@ -2208,7 +2244,7 @@ class DocumentWidget(QWidget):
         """What an export contains: the pages kept (all but the discarded and
         chopped-from ones) and the chops to apply, as plain data."""
         kept = [i for i in range(len(self._page_sizes)) if i not in self.red and i not in self.chopped]
-        chops = [(pl.src_page, pl.src_rect, pl.dst_page, pl.dst_rect, pl.src_flip)
+        chops = [(pl.src_page, pl.src_rect, pl.dst_page, pl.dst_rect, pl.turned)
                  for c in self.chops for pl in c.pieces()]
         annotations = [(a.page, a.rect, a.text) for a in self.annotations]
         return kept, chops, annotations
@@ -2258,7 +2294,11 @@ def toolbar_icon(kind: str) -> QIcon:
     elif kind == "close":   # a cross
         line((6, 6), (18, 18))
         line((18, 6), (6, 18))
-    elif kind == "chop":    # scissors
+    elif kind in ("chop", "chop_rotated"):    # scissors (upside down for the turned-round chop)
+        if kind == "chop_rotated":
+            painter.translate(12, 12)
+            painter.rotate(180)
+            painter.translate(-12, -12)
         painter.drawEllipse(QPointF(7, 18), 3, 3)
         painter.drawEllipse(QPointF(17, 18), 3, 3)
         line((9, 15.5), (18, 4))
@@ -2344,6 +2384,130 @@ class EmptyColumns(QWidget):
         self._row.setContentsMargins(0, 0, (self.width() - 2 * THUMB_COLUMN_WIDTH) % 2, 0)
 
 
+class FlowLayout(QLayout):
+    """Lays its items out left to right, wrapping onto more lines when it runs
+    out of width. Items are centred vertically on their line. Separators (marked
+    with the property "separator") are left out at the start and end of a line."""
+
+    def __init__(self, parent: QWidget | None = None, spacing: int = 2):
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self.setSpacing(spacing)
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._arrange(QRect(0, 0, width, 0), apply=False)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._arrange(rect, apply=True)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        # As narrow as the widest single item: everything else wraps.
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    @staticmethod
+    def _is_separator(item: QLayoutItem) -> bool:
+        widget = item.widget()
+        return widget is not None and bool(widget.property("separator"))
+
+    def _arrange(self, rect: QRect, apply: bool) -> int:
+        """Place the items within `rect` (if `apply`); return the height needed."""
+        m = self.contentsMargins()
+        area = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        gap = self.spacing()
+        items = [i for i in self._items if not i.isEmpty()]
+        lines: list[list[QLayoutItem]] = []
+        line: list[QLayoutItem] = []
+        x = 0
+        for k, item in enumerate(items):
+            w = item.sizeHint().width()
+            if self._is_separator(item):
+                # Only between two items on the same line.
+                nxt = items[k + 1] if k + 1 < len(items) else None
+                if not line or nxt is None or x + gap + w + gap + nxt.sizeHint().width() > area.width():
+                    if apply:
+                        item.setGeometry(QRect())
+                    continue
+            elif line and x + gap + w > area.width():
+                lines.append(line)
+                line, x = [], 0
+            x += (gap if line else 0) + w
+            line.append(item)
+        if line:
+            lines.append(line)
+        y = area.top()
+        for line in lines:
+            height = max(i.sizeHint().height() for i in line)
+            x = area.left()
+            for item in line:
+                hint = item.sizeHint()
+                if apply:
+                    item.setGeometry(QRect(x, y + (height - hint.height()) // 2, hint.width(), hint.height()))
+                x += hint.width() + gap
+            y += height + gap
+        return (y - gap if lines else y) - rect.top() + m.bottom()
+
+
+class FlowToolBar(QWidget):
+    """A toolbar whose buttons wrap onto more lines when the window is too
+    narrow for them all, instead of hiding the rest behind an overflow menu."""
+
+    def __init__(self, icon_size: QSize):
+        super().__init__()
+        self._icon_size = icon_size
+        self._flow = FlowLayout(self)
+        self._flow.setContentsMargins(4, 3, 4, 3)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        policy = self.sizePolicy()
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def addAction(self, action: QAction) -> None:
+        button = QToolButton()
+        button.setDefaultAction(action)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        button.setIconSize(self._icon_size)
+        button.setAutoRaise(True)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._flow.addWidget(button)
+
+    def addSeparator(self) -> None:
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.VLine)
+        line.setFrameShadow(QFrame.Shadow.Sunken)
+        line.setFixedSize(9, self._icon_size.height() + 4)
+        line.setProperty("separator", True)
+        self._flow.addWidget(line)
+
+    def addWidget(self, widget: QWidget) -> None:
+        self._flow.addWidget(widget)
+
+
 class MainWindow(QMainWindow):
     """The toolbar, plus the open document (or empty columns if there is none)."""
 
@@ -2364,13 +2528,22 @@ class MainWindow(QMainWindow):
     # ----- toolbar --------------------------------------------------------
 
     def _build_toolbar(self) -> None:
-        """Add buttons here as the app grows."""
-        bar = QToolBar("Main")
-        bar.setMovable(False)
-        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        bar.setIconSize(QSize(20, 20))
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, bar)
+        """Add buttons here as the app grows. The toolbar sits above the
+        document and wraps onto more lines in a narrow window."""
+        bar = FlowToolBar(QSize(20, 20))
         self.toolbar = bar
+        rule = QFrame()   # a line between the toolbar and the document
+        rule.setFrameShape(QFrame.Shape.HLine)
+        rule.setFrameShadow(QFrame.Shadow.Sunken)
+        frame = QWidget()
+        column = QVBoxLayout(frame)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(bar)
+        column.addWidget(rule)
+        self._body_layout = column
+        self._body: QWidget | None = None
+        self.setCentralWidget(frame)
         self._add_action("Open", self._open, [], "Open a PDF", "open")
         self._export_action = self._add_action(
             "Export", self._export, [],
@@ -2380,6 +2553,12 @@ class MainWindow(QMainWindow):
             "Chop", self._chop,
             [QKeySequence(Qt.Key.Key_Return), QKeySequence(Qt.Key.Key_Enter)],
             "Copy the source slice onto the destination", "chop", shown="Enter")
+        self._chop_rotated_action = self._add_action(
+            "Australian Chop", lambda: self._chop(rotate=True),
+            [QKeySequence(Qt.KeyboardModifier.ShiftModifier | Qt.Key.Key_Return),
+             QKeySequence(Qt.KeyboardModifier.ShiftModifier | Qt.Key.Key_Enter)],
+            "Copy the source slice onto the destination turned round 180 degrees (upside down)",
+            "chop_rotated", shown="Shift + Enter")
         self._discard_action = self._add_action(
             "Discard source page", lambda: self.doc and self.doc.discard_current(),
             [QKeySequence(Qt.Key.Key_Backspace)],
@@ -2414,40 +2593,49 @@ class MainWindow(QMainWindow):
         bar.addSeparator()
         # How chops squeeze out whitespace.
         self._squeeze_slider = self._add_slider(
-            bar, "w/s comp", 100, 0,
+            bar, "Whitespace compression", 100, 0,
             "How much of each blank horizontal stripe in the source slice is removed when chopping "
             "(0% = none, 100% = all of it), e.g. to undo double spacing")
         self._tolerance_slider = self._add_slider(
-            bar, "w/s tol.", 50, 10,
+            bar, "Whitespace tolerance", 50, 10,
             "How dark a pixel may be and still count as white when looking for blank stripes")
         bar.addSeparator()
         self._close_action = self._add_action(
             "Close", self.close_pdf, [],
             "Close this PDF (progress is already saved)", "close")
 
-    def _add_slider(self, bar: QToolBar, text: str, maximum: int, value: int, tip: str) -> QSlider:
-        """A percentage slider on a toolbar, with its name beside it."""
+    def _add_slider(self, bar: FlowToolBar, text: str, maximum: int, value: int, tip: str) -> QSlider:
+        """A percentage slider on the toolbar, labelled with its current value."""
         box = QWidget()
         box.setToolTip(tip)
         row = QHBoxLayout(box)
         row.setContentsMargins(6, 0, 6, 0)
         row.setSpacing(4)
+        label = QLabel()
         slider = QSlider(Qt.Orientation.Horizontal)
         slider.setRange(0, maximum)
         slider.setValue(value)
-        slider.setFixedWidth(90)
+        slider.setFixedWidth(160)
         # No keyboard focus: the arrow keys and Enter keep scrolling and chopping.
         slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        row.addWidget(QLabel(text))
+        # Wide enough for the longest value, so the toolbar doesn't shift as it changes.
+        label.setMinimumWidth(label.fontMetrics().horizontalAdvance(f"{text}: {maximum}%"))
+
+        def show(v: int) -> None:
+            label.setText(f"{text}: {v}%")
+
+        slider.valueChanged.connect(show)
+        show(value)
+        row.addWidget(label)
         row.addWidget(slider)
         box.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         bar.addWidget(box)
         return slider
 
-    def _chop(self) -> None:
+    def _chop(self, rotate: bool = False) -> None:
         if self.doc is not None:
             self.doc.chop(squeeze=self._squeeze_slider.value() / 100,
-                          tolerance=self._tolerance_slider.value() / 100)
+                          tolerance=self._tolerance_slider.value() / 100, rotate=rotate)
 
     def _add_action(self, text: str, slot, shortcuts: list[QKeySequence], tip: str, icon: str,
                     shown: str | None = None) -> QAction:
@@ -2465,6 +2653,7 @@ class MainWindow(QMainWindow):
         action.setShortcuts(shortcuts)
         action.setToolTip(tip)
         action.triggered.connect(lambda _checked=False: slot())
+        self.addAction(action)   # (so its shortcut works wherever the focus is in the window)
         self.toolbar.addAction(action)
         return action
 
@@ -2474,6 +2663,7 @@ class MainWindow(QMainWindow):
         self._close_action.setEnabled(has_doc)
         self._export_action.setEnabled(has_doc)
         self._chop_action.setEnabled(has_doc and doc.can_chop())
+        self._chop_rotated_action.setEnabled(has_doc and doc.can_chop())
         self._discard_action.setEnabled(has_doc and doc.can_discard())
         # The same button restores a page that is already discarded.
         restore = has_doc and doc.source_page_discarded()
@@ -2568,8 +2758,18 @@ class MainWindow(QMainWindow):
 
     def _show_empty(self) -> None:
         self.setWindowTitle(APP_NAME)
-        self.setCentralWidget(EmptyColumns())
+        self._set_body(EmptyColumns())
         self._refresh_actions()
+
+    def _set_body(self, widget: QWidget) -> None:
+        """Show `widget` under the toolbar in place of what was there (which is deleted)."""
+        if self._body is not None:
+            self._body_layout.removeWidget(self._body)
+            self._body.hide()
+            self._body.setParent(None)
+            self._body.deleteLater()
+        self._body = widget
+        self._body_layout.addWidget(widget, stretch=1)
 
     def open_pdf(self, path: str) -> bool:
         """Open a PDF in place of the current one. Returns False if it can't be read."""
@@ -2581,7 +2781,7 @@ class MainWindow(QMainWindow):
             return False
         self._close_doc()
         self.doc = DocumentWidget(path, sizes)
-        self.setCentralWidget(self.doc)   # also deletes the previous central widget
+        self._set_body(self.doc)
         self.setWindowTitle(f"{APP_NAME} - {Path(path).name} ({len(sizes)} pages)")
         self.doc.state_changed.connect(self._refresh_actions)
         self._refresh_actions()
