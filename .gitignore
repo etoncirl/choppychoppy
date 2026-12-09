@@ -1,0 +1,13 @@
+# Documents and working files (may contain personal or copyrighted material)
+*.pdf
+*.json
+*.json.bak
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# macOS
+.DS_Store
