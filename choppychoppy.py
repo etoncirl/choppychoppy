@@ -65,7 +65,10 @@ onto the left pane, starting at the left slice's top edge, and the page it
 came from is excluded automatically (and hidden from the left column too). On
 such a page the chopped-out part is tinted green and the rest, which will be
 discarded unless more is chopped, red. A chopped page can't be discarded as
-a whole (red). Chopping is refused, with a forbidden cursor, when both panes
+a whole (red). If the top of the destination slice is in the bottom quarter of something
+already pasted (or captioned) there, the chop goes just underneath it instead,
+and the destination slice moves down to match, as long as there is room.
+Chopping is refused, with a forbidden cursor, when both panes
 are on the same page.
 
 The state (discarded pages and chops) is saved after every change to a JSON
@@ -1057,6 +1060,27 @@ class PdfView(QGraphicsView):
         self.viewport().update()
         self._emit_status()
 
+    def move_slice_top(self, page: int, frac: float) -> None:
+        """Move the slice so its top is at `frac` of the way down `page` (or a
+        hair below it). The ruler moves; the document only scrolls if the slice
+        would otherwise run off the bottom of the pane."""
+        if not (self._slice_enabled and self._tops):
+            return
+        vh = max(1, self.viewport().height())
+        height = self._rulers[1] - self._rulers[0]
+        y = self._tops[page] + frac * self._items[page].rect.height()   # scene y
+        # (Rounded down the pane, never up, so the top doesn't land on what's above.)
+        vy = math.ceil(y - self.mapToScene(0, 0).y() - 1e-6)
+        lowest = math.floor((1.0 - height) * vh)
+        if vy > lowest or vy < 0:
+            bar = self.verticalScrollBar()
+            bar.setValue(bar.value() + (vy - lowest if vy > lowest else vy))
+            vy = math.ceil(y - self.mapToScene(0, 0).y() - 1e-6)
+        vy = min(max(vy, 0), lowest)
+        self._rulers = [vy / vh, vy / vh + height]
+        self.viewport().update()
+        self._emit_status()
+
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.RightButton:
             self._pan_y = event.position().toPoint().y()
@@ -1674,15 +1698,33 @@ class DocumentWidget(QWidget):
         src, dst = self.right_view.slice_range(), self.left_view.slice_range()
         if not (src and dst) or src[0][0] == dst[0][0]:
             return None
-        planned = plan_chop(self._page_sizes, src[0], src[1], dst[0], flip=src[0][0] in self.flipped)
+        planned = plan_chop(self._page_sizes, src[0], src[1], self._dst_start(dst), flip=src[0][0] in self.flipped)
         return planned[0] if planned and self._chop_fits(planned[0]) else None
+
+    PUSH_ZONE = 0.25   # the bottom quarter of a pasted piece or caption
+
+    def _dst_start(self, dst: tuple[tuple[int, float], tuple[int, float]]) -> tuple[int, float]:
+        """Where a chop onto the destination slice starts: the slice's top, unless
+        that is in the bottom quarter of something already pasted (or a caption),
+        in which case it is pushed down to just underneath it. (Whether it then
+        fits is checked like any other chop.)"""
+        page, frac = dst[0]
+        height = self._page_sizes[page][1]
+        y = frac * height
+        blocks = ([c.placement.dst_rect for c in self.chops if c.placement.dst_page == page]
+                  + [a.rect for a in self.annotations if a.page == page])
+        for _, top, _, bottom in blocks:
+            if bottom - (bottom - top) * self.PUSH_ZONE <= y < bottom - 0.01:
+                return page, bottom / height
+        return page, frac
 
     def _rotated_chop(self) -> Placement | None:
         """The plain chop, but pasted turned round (Shift+Enter), or None if not allowed."""
         src, dst = self.right_view.slice_range(), self.left_view.slice_range()
         if not (src and dst) or src[0][0] == dst[0][0]:
             return None
-        planned = plan_chop(self._page_sizes, src[0], src[1], dst[0], flip=src[0][0] in self.flipped, rotate=True)
+        planned = plan_chop(self._page_sizes, src[0], src[1], self._dst_start(dst),
+                            flip=src[0][0] in self.flipped, rotate=True)
         return planned[0] if planned and self._chop_fits(planned[0]) else None
 
     def _squeezed_chop(self, squeeze: float, tolerance: float, rotate: bool = False,
@@ -1706,7 +1748,7 @@ class DocumentWidget(QWidget):
             return None
         if flip:   # measured on the page's own orientation; plan_chop wants them as displayed
             blank = [(sh - b, sh - a) for a, b in blank]
-        planned = plan_chop(self._page_sizes, src[0], src[1], dst[0], flip, blank, squeeze, rotate)
+        planned = plan_chop(self._page_sizes, src[0], src[1], self._dst_start(dst), flip, blank, squeeze, rotate)
         return planned if planned and self._chop_fits(planned[0]) else None
 
     def _chop_fits(self, new: Placement) -> bool:
@@ -1795,6 +1837,11 @@ class DocumentWidget(QWidget):
             squeezed = self._squeezed_chop(squeeze, tolerance, rotate, edge)
             if squeezed is not None:
                 placement, strips = squeezed
+        dst = self.left_view.slice_range()
+        start = placement.dst_rect[1] / self._page_sizes[placement.dst_page][1]
+        if dst and abs(start - dst[0][1]) * self._page_sizes[placement.dst_page][1] > 0.01:
+            # Pushed down below something already there: the selection follows.
+            self.left_view.move_slice_top(placement.dst_page, start)
         rects = self._flight_rects(placement) if animate else None
         if rects is not None and rotate:   # the flying picture turns round too
             pixmap, start, end = rects
