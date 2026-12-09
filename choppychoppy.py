@@ -33,6 +33,16 @@ it is tinted red in the right pane and thumbnails, and hidden from the left colu
 On a page that is already discarded the button reads Restore source page and
 bringing it back is the same key; on a chopped (green/red) page it is greyed out.
 
+Whitespace compression (the slider on the second toolbar row, 0-100%, default
+0) squeezes the blank stripes out of a chop, e.g. the double spacing of a typed
+essay. When Enter is pressed every horizontal row of pixels in the source
+slice is checked: a row with no pixel darker than the Whitespace tolerance
+(0-50%, default 10%: how dark a pixel may be and still count as white) is
+empty, and each run of empty rows is shortened by the compression amount
+(taken out of its middle; 100% removes it completely). Rows with any dark
+pixel are never touched. The squeezed piece is shorter, so it may now fit
+where the whole slice would have been cut off at the bottom of the page.
+
 Rotate source page turns the source pane's page upside down (and back), for a
 scan that came out flipped: chops from it are then taken (and pasted) as
 they look on screen, so they land upright. Only the source side shows the
@@ -112,6 +122,7 @@ from PySide6.QtGui import (QAction, QColor, QFont, QFontMetricsF, QIcon, QImage,
                            QPainter, QPen, QPixmap, QPolygonF, QShortcut)
 from PySide6.QtWidgets import (
     QApplication,
+    QSlider,
     QFileDialog,
     QFrame,
     QGraphicsItem,
@@ -349,11 +360,51 @@ def export_pdf(src_path: str, out_path: str, kept: list[int],
         src.close()
 
 
-def _render_clip(oid: int, page_no: int, rect: tuple[float, float, float, float], scale: float):
-    """Render just `rect` (PDF points) of a page."""
+def _render_clip(oid: int, page_no: int, rect: tuple[float, float, float, float], scale: float,
+                 rows: tuple[tuple[float, float], ...] | None = None):
+    """Render just `rect` (PDF points) of a page.
+
+    With `rows` (y ranges in points, top to bottom, all inside `rect`) only those
+    bands are kept, stacked one under the other: a chop with its whitespace squeezed out."""
     page = _worker_doc[page_no]
     pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=pymupdf.Rect(*rect), alpha=False)
-    return oid, scale, pix.width, pix.height, pix.stride, pix.samples
+    if not rows:
+        return oid, scale, pix.width, pix.height, pix.stride, pix.samples
+    samples, stride = pix.samples, pix.stride
+    parts = []
+    for y0, y1 in rows:   # row r of the pixmap is at y = (pix.y + r) / scale
+        r0 = min(max(round(y0 * scale) - pix.y, 0), pix.height)
+        r1 = min(max(round(y1 * scale) - pix.y, r0), pix.height)
+        parts.append(samples[r0 * stride:r1 * stride])
+    data = b"".join(parts)
+    if not data:
+        return oid, scale, pix.width, pix.height, stride, samples
+    return oid, scale, pix.width, len(data) // stride, stride, data
+
+
+def find_blank_rows(page, rect: tuple[float, float, float, float], tolerance: float,
+                    scale: float = 2.0) -> list[tuple[float, float]]:
+    """The y ranges (PDF points, within `rect`) of the runs of empty rows of pixels.
+
+    A row is empty when no pixel in it is darker than `tolerance` (0 = only pure
+    white counts, 0.5 = anything at least half white does)."""
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=pymupdf.Rect(*rect),
+                          colorspace=pymupdf.csGRAY, alpha=False)
+    samples, stride, width = pix.samples, pix.stride, pix.width
+    threshold = 255 * (1 - tolerance)
+    runs: list[tuple[float, float]] = []
+    start = None
+    for r in range(pix.height + 1):
+        blank = r < pix.height and min(samples[r * stride:r * stride + width]) >= threshold
+        if blank and start is None:
+            start = r
+        elif not blank and start is not None:
+            y0 = max((pix.y + start) / scale, rect[1])
+            y1 = min((pix.y + r) / scale, rect[3])
+            if y1 > y0:
+                runs.append((y0, y1))
+            start = None
+    return runs
 
 
 # ---------------------------------------------------------------------------
@@ -374,7 +425,9 @@ class Placement(NamedTuple):
 
 def plan_chop(sizes: list[tuple[float, float]],
               src_start: tuple[int, float], src_end: tuple[int, float],
-              dst_start: tuple[int, float], flip: bool = False) -> list[Placement]:
+              dst_start: tuple[int, float], flip: bool = False,
+              blank: list[tuple[float, float]] = (), squeeze: float = 0.0,
+              ) -> tuple[Placement, tuple[Placement, ...]] | None:
     """Work out how a source slice lands on the destination page.
 
     A slice always lies within one page: from `src_start` to `src_end` (page,
@@ -384,6 +437,14 @@ def plan_chop(sizes: list[tuple[float, float]],
     With `flip` the source page is being shown (and chopped) upside down: the
     fractions are measured on that flipped view, the rect recorded is in the
     page's own orientation, and the piece is pasted turned over to be upright.
+
+    `blank` lists runs of empty rows in the slice (points, as displayed); each is
+    shortened by the fraction `squeeze` (taken out of its middle), so the piece
+    is pasted as several strips laid end to end.
+
+    Returns (the whole chop, its strips), or None if nothing would be pasted.
+    The whole chop spans the source rows used and the destination area filled;
+    the strips are empty unless whitespace was actually taken out.
     """
     (p, f0), (_, f1) = src_start, src_end
     sw, sh = sizes[p]
@@ -392,13 +453,44 @@ def plan_chop(sizes: list[tuple[float, float]],
     dw, dh = sizes[d_page]
     d_y = d_frac * dh
     s = dw / sw
-    take = min(y1 - y0, (dh - d_y) / s)
-    if take <= 0.5:
-        return []
-    # The part kept is the top of the slice as displayed; on a flipped page that
-    # is the bottom of the same rows in the page's own orientation.
-    own = (sh - (y0 + take), sh - y0) if flip else (y0, y0 + take)
-    return [Placement(p, (0.0, own[0], sw, own[1]), d_page, (0.0, d_y, dw, d_y + take * s), flip)]
+    # The parts of the slice that are kept, top to bottom as displayed.
+    kept: list[tuple[float, float]] = []
+    y = y0
+    if squeeze > 0:
+        for a, b in sorted(blank):
+            mid, half = (a + b) / 2, (b - a) * squeeze / 2
+            a, b = max(mid - half, y), min(mid + half, y1)
+            if b - a < 0.1:
+                continue
+            if a > y:
+                kept.append((y, a))
+            y = b
+    if y1 > y:
+        kept.append((y, y1))
+    # Lay them end to end from dst_start, cut off at the bottom of the page.
+    room = (dh - d_y) / s
+    pieces: list[tuple[float, float, float]] = []   # (source top, source bottom, offset)
+    used = 0.0
+    for a, b in kept:
+        take = min(b - a, room - used)
+        if take <= 0.01:
+            break
+        pieces.append((a, a + take, used))
+        used += take
+    if used <= 0.5:
+        return None
+
+    def placement(a: float, b: float, offset: float) -> Placement:
+        # On a flipped page the rows shown at the top are the bottom ones in the
+        # page's own orientation.
+        own = (sh - b, sh - a) if flip else (a, b)
+        return Placement(p, (0.0, own[0], sw, own[1]), d_page,
+                         (0.0, d_y + offset * s, dw, d_y + (offset + b - a) * s), flip)
+
+    whole = placement(pieces[0][0], pieces[-1][1], 0.0)
+    whole = whole._replace(dst_rect=(0.0, d_y, dw, d_y + used * s))
+    strips = tuple(placement(*piece) for piece in pieces) if len(pieces) > 1 else ()
+    return whole, strips
 
 
 # Captions ("annotations"): text in a grey box just under a region of a destination page.
@@ -474,7 +566,11 @@ def _draw_caption(page, rect: tuple[float, float, float, float], text: str) -> N
 
 class Chop(NamedTuple):
     id: int
-    placement: Placement
+    placement: Placement                  # the whole chop: source rows used, area filled
+    strips: tuple[Placement, ...] = ()    # the pieces actually pasted, if whitespace was squeezed out
+
+    def pieces(self) -> tuple[Placement, ...]:
+        return self.strips or (self.placement,)
 
 
 def _y_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
@@ -485,10 +581,13 @@ def _y_overlap(a: tuple[float, float, float, float], b: tuple[float, float, floa
 class ClipOverlay:
     """A pasted piece on a destination page, rendered lazily from its source."""
 
-    def __init__(self, oid: int, placement: Placement):
+    def __init__(self, oid: int, placement: Placement, strips: tuple[Placement, ...] = ()):
         self.oid = oid
         self.src_page = placement.src_page
         self.src_rect = placement.src_rect
+        # With strips, only these source rows (page's own orientation, top to
+        # bottom) are shown, stacked; turned over as a whole if flipped.
+        self.rows = tuple(sorted((st.src_rect[1], st.src_rect[3]) for st in strips)) or None
         self.flip = placement.src_flip
         self.dst_page = placement.dst_page
         x0, y0, x1, y1 = placement.dst_rect
@@ -1167,8 +1266,8 @@ class PdfView(QGraphicsView):
 
     # ----- pasted pieces --------------------------------------------------
 
-    def add_overlay(self, placement: Placement, oid: int) -> None:
-        ov = ClipOverlay(oid, placement)
+    def add_overlay(self, placement: Placement, oid: int, strips: tuple[Placement, ...] = ()) -> None:
+        ov = ClipOverlay(oid, placement, strips)
         self._overlays[oid] = ov
         self._items[ov.dst_page].overlays.append(ov)
         self._items[ov.dst_page].update()
@@ -1200,7 +1299,7 @@ class PdfView(QGraphicsView):
             if scale <= 0 or scale == ov.scale:
                 continue
             try:
-                future = self._pool.submit(_render_clip, ov.oid, ov.src_page, ov.src_rect, scale)
+                future = self._pool.submit(_render_clip, ov.oid, ov.src_page, ov.src_rect, scale, ov.rows)
             except RuntimeError:          # pool already shut down (window closing)
                 return
             self._clip_in_flight[ov.oid] = scale
@@ -1496,6 +1595,7 @@ class DocumentWidget(QWidget):
         self._history: list[tuple] = []
         self._redo: list[tuple] = []   # undone entries; cleared by any new action
         self._can_chop = False
+        self._src_doc = None  # the PDF, opened here when a chop needs its whitespace scanned
         self._flight = None   # (flying picture, animation) while a chop is in flight
         self._frozen = False  # input is swallowed while the piece is flying
         self.right_view.view_changed.connect(self._update_chop_allowed)
@@ -1555,24 +1655,48 @@ class DocumentWidget(QWidget):
         src, dst = self.right_view.slice_range(), self.left_view.slice_range()
         if not (src and dst) or src[0][0] == dst[0][0]:
             return None
-        placements = plan_chop(self._page_sizes, src[0], src[1], dst[0], flip=src[0][0] in self.flipped)
-        if not placements:
+        planned = plan_chop(self._page_sizes, src[0], src[1], dst[0], flip=src[0][0] in self.flipped)
+        return planned[0] if planned and self._chop_fits(planned[0]) else None
+
+    def _squeezed_chop(self, squeeze: float, tolerance: float) -> tuple[Placement, tuple[Placement, ...]] | None:
+        """The chop with the source slice's whitespace squeezed out (see plan_chop),
+        or None if that isn't possible or allowed."""
+        src, dst = self.right_view.slice_range(), self.left_view.slice_range()
+        if not (src and dst):
             return None
-        new = placements[0]
+        (page, f0), (_, f1) = src
+        sw, sh = self._page_sizes[page]
+        flip = page in self.flipped
+        y0, y1 = f0 * sh, f1 * sh
+        own = (sh - y1, sh - y0) if flip else (y0, y1)
+        try:
+            if self._src_doc is None:
+                self._src_doc = pymupdf.open(self.pdf_path)
+            blank = find_blank_rows(self._src_doc[page], (0.0, own[0], sw, own[1]), tolerance)
+        except Exception as exc:
+            print(f"Page {page + 1}: whitespace scan failed: {exc!r}", file=sys.stderr)
+            return None
+        if flip:   # measured on the page's own orientation; plan_chop wants them as displayed
+            blank = [(sh - b, sh - a) for a, b in blank]
+        planned = plan_chop(self._page_sizes, src[0], src[1], dst[0], flip, blank, squeeze)
+        return planned if planned and self._chop_fits(planned[0]) else None
+
+    def _chop_fits(self, new: Placement) -> bool:
+        """Whether a chop is allowed alongside the existing chops and captions."""
         # A page can't be both chopped from and pasted onto.
         # (A page with a caption on it counts as pasted onto.)
         if (new.dst_page in self.chopped or any(c.placement.dst_page == new.src_page for c in self.chops)
                 or any(a.page == new.src_page for a in self.annotations)):
-            return None
+            return False
         if any(a.page == new.dst_page and _y_overlap(a.rect, new.dst_rect) for a in self.annotations):
-            return None
+            return False
         for chop in self.chops:
             old = chop.placement
             if old.src_page == new.src_page and _y_overlap(old.src_rect, new.src_rect):
-                return None
+                return False
             if old.dst_page == new.dst_page and _y_overlap(old.dst_rect, new.dst_rect):
-                return None
-        return new
+                return False
+        return True
 
     def _update_chop_allowed(self) -> None:
         self._can_chop = self._planned_chop() is not None
@@ -1607,31 +1731,41 @@ class DocumentWidget(QWidget):
 
     def _attach_chop(self, chop: Chop) -> None:
         self.chops.append(chop)
-        self.left_view.add_overlay(chop.placement, chop.id)
-        self.left_thumbs.add_overlay(chop.placement, chop.id)
+        self.left_view.add_overlay(chop.placement, chop.id, chop.strips)
+        self.left_thumbs.add_overlay(chop.placement, chop.id, chop.strips)
 
     def _detach_chop(self, chop_id: int) -> None:
         self.chops = [c for c in self.chops if c.id != chop_id]
         self.left_view.remove_overlay(chop_id)
         self.left_thumbs.remove_overlay(chop_id)
 
-    def chop(self, animate: bool = True) -> None:
+    def chop(self, animate: bool = True, squeeze: float = 0.0, tolerance: float = 0.1) -> None:
         """Copy the source slice onto the destination at its target position, and
         exclude the page it was taken from. The piece flies across first (input
-        is frozen for the quarter of a second that takes)."""
+        is frozen for the quarter of a second that takes).
+
+        `squeeze` (0-1) shortens each run of empty rows of pixels in the slice by
+        that fraction; `tolerance` (0-0.5) is how dark a pixel may be and still
+        count as empty."""
         if self._frozen:
             return
         placement = self._planned_chop()
         if placement is None:
             return
+        strips: tuple[Placement, ...] = ()
+        if squeeze > 0:
+            # (If squeezing makes it reach something the plain chop wouldn't, it isn't squeezed.)
+            squeezed = self._squeezed_chop(squeeze, tolerance)
+            if squeezed is not None:
+                placement, strips = squeezed
         rects = self._flight_rects(placement) if animate else None
         if rects is None:
-            self._apply_chop(placement)
+            self._apply_chop(placement, strips)
         else:
-            self._start_flight(placement, *rects)
+            self._start_flight(placement, strips, *rects)
 
-    def _apply_chop(self, placement: Placement) -> int:
-        chop = Chop(self._next_chop_id, placement)
+    def _apply_chop(self, placement: Placement, strips: tuple[Placement, ...] = ()) -> int:
+        chop = Chop(self._next_chop_id, placement, strips)
         self._next_chop_id += 1
         self._record(("chop", chop, placement.src_page in self.red))
         self._attach_chop(chop)
@@ -1681,7 +1815,8 @@ class DocumentWidget(QWidget):
         end = QRect(dst_view.viewport().mapTo(self, origin), QSize(round((x1 - x0) * k), round((ty1 - ty0) * k)))
         return pixmap, start, end
 
-    def _start_flight(self, placement: Placement, pixmap: QPixmap, start: QRect, end: QRect) -> None:
+    def _start_flight(self, placement: Placement, strips: tuple[Placement, ...],
+                      pixmap: QPixmap, start: QRect, end: QRect) -> None:
         label = QLabel(self)
         label.setPixmap(pixmap)
         label.setScaledContents(True)
@@ -1695,7 +1830,7 @@ class DocumentWidget(QWidget):
         animation.setStartValue(start)
         animation.setEndValue(end)
         animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
-        animation.finished.connect(lambda: self._land(placement))
+        animation.finished.connect(lambda: self._land(placement, strips))
         self._flight = (label, animation)
         self._frozen = True
         QApplication.instance().installEventFilter(self)
@@ -1706,14 +1841,14 @@ class DocumentWidget(QWidget):
             self._frozen = False
             QApplication.instance().removeEventFilter(self)
 
-    def _land(self, placement: Placement) -> None:
+    def _land(self, placement: Placement, strips: tuple[Placement, ...] = ()) -> None:
         """The piece has arrived: input is live again and the chop is made. The
         flying picture stays (ignoring the mouse) for a moment, until the real
         pasted piece has been drawn underneath it."""
         if self._flight is None:
             return
         self._unfreeze()
-        chop_id = self._apply_chop(placement)
+        chop_id = self._apply_chop(placement, strips)
         self._wait_for_paste(chop_id, 8)
 
     def _wait_for_paste(self, chop_id: int, tries: int) -> None:
@@ -1944,7 +2079,9 @@ class DocumentWidget(QWidget):
                 {"id": c.id,
                  "src_page": c.placement.src_page, "src_rect": list(c.placement.src_rect),
                  "dst_page": c.placement.dst_page, "dst_rect": list(c.placement.dst_rect),
-                 "src_flip": c.placement.src_flip}
+                 "src_flip": c.placement.src_flip,
+                 # the pieces actually pasted, when whitespace was squeezed out
+                 "strips": [{"src_rect": list(st.src_rect), "dst_rect": list(st.dst_rect)} for st in c.strips]}
                 for c in self.chops
             ],
         }
@@ -1975,7 +2112,10 @@ class DocumentWidget(QWidget):
                                bool(c.get("src_flip", False)))
                 if not (0 <= pl.src_page < n and 0 <= pl.dst_page < n):
                     raise ValueError("page out of range")
-                chops.append(Chop(int(c["id"]), pl))
+                strips = tuple(pl._replace(src_rect=tuple(map(float, st["src_rect"])),
+                                           dst_rect=tuple(map(float, st["dst_rect"])))
+                               for st in c.get("strips", []))
+                chops.append(Chop(int(c["id"]), pl, strips))
             flipped = {int(p) for p in state.get("flipped", [])}
             annotations = [Annotation(int(a["id"]), int(a["page"]), tuple(map(float, a["rect"])), str(a["text"]))
                            for a in state.get("annotations", [])]
@@ -2004,8 +2144,8 @@ class DocumentWidget(QWidget):
         self.chops = chops
         self._next_chop_id = max((c.id for c in chops), default=-1) + 1
         for chop in chops:
-            self.left_view.add_overlay(chop.placement, chop.id)
-            self.left_thumbs.add_overlay(chop.placement, chop.id)
+            self.left_view.add_overlay(chop.placement, chop.id, chop.strips)
+            self.left_thumbs.add_overlay(chop.placement, chop.id, chop.strips)
         self._rebuild_chopped()
         self._apply_excluded()
         return True
@@ -2060,13 +2200,16 @@ class DocumentWidget(QWidget):
         if self._pool is not None:
             self._pool.shutdown(wait=True, cancel_futures=True)
             self._pool = None
+        if self._src_doc is not None:
+            self._src_doc.close()
+            self._src_doc = None
 
     def export_spec(self) -> tuple[list[int], list[tuple], list[tuple]]:
         """What an export contains: the pages kept (all but the discarded and
         chopped-from ones) and the chops to apply, as plain data."""
         kept = [i for i in range(len(self._page_sizes)) if i not in self.red and i not in self.chopped]
-        chops = [(c.placement.src_page, c.placement.src_rect, c.placement.dst_page, c.placement.dst_rect,
-                  c.placement.src_flip) for c in self.chops]
+        chops = [(pl.src_page, pl.src_rect, pl.dst_page, pl.dst_rect, pl.src_flip)
+                 for c in self.chops for pl in c.pieces()]
         annotations = [(a.page, a.rect, a.text) for a in self.annotations]
         return kept, chops, annotations
 
@@ -2234,7 +2377,7 @@ class MainWindow(QMainWindow):
             "Export the result as a new PDF: kept pages with the chops pasted in", "export")
         bar.addSeparator()
         self._chop_action = self._add_action(
-            "Chop", lambda: self.doc and self.doc.chop(),
+            "Chop", self._chop,
             [QKeySequence(Qt.Key.Key_Return), QKeySequence(Qt.Key.Key_Enter)],
             "Copy the source slice onto the destination", "chop", shown="Enter")
         self._discard_action = self._add_action(
@@ -2269,9 +2412,42 @@ class MainWindow(QMainWindow):
             "Reset all pages", self._reset_all, [],
             "Remove every chop and discard (asks first)", "reset")
         bar.addSeparator()
+        # How chops squeeze out whitespace.
+        self._squeeze_slider = self._add_slider(
+            bar, "w/s comp", 100, 0,
+            "How much of each blank horizontal stripe in the source slice is removed when chopping "
+            "(0% = none, 100% = all of it), e.g. to undo double spacing")
+        self._tolerance_slider = self._add_slider(
+            bar, "w/s tol.", 50, 10,
+            "How dark a pixel may be and still count as white when looking for blank stripes")
+        bar.addSeparator()
         self._close_action = self._add_action(
             "Close", self.close_pdf, [],
             "Close this PDF (progress is already saved)", "close")
+
+    def _add_slider(self, bar: QToolBar, text: str, maximum: int, value: int, tip: str) -> QSlider:
+        """A percentage slider on a toolbar, with its name beside it."""
+        box = QWidget()
+        box.setToolTip(tip)
+        row = QHBoxLayout(box)
+        row.setContentsMargins(6, 0, 6, 0)
+        row.setSpacing(4)
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(0, maximum)
+        slider.setValue(value)
+        slider.setFixedWidth(90)
+        # No keyboard focus: the arrow keys and Enter keep scrolling and chopping.
+        slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        row.addWidget(QLabel(text))
+        row.addWidget(slider)
+        box.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        bar.addWidget(box)
+        return slider
+
+    def _chop(self) -> None:
+        if self.doc is not None:
+            self.doc.chop(squeeze=self._squeeze_slider.value() / 100,
+                          tolerance=self._tolerance_slider.value() / 100)
 
     def _add_action(self, text: str, slot, shortcuts: list[QKeySequence], tip: str, icon: str,
                     shown: str | None = None) -> QAction:
