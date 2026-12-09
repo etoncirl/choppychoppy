@@ -40,7 +40,9 @@ slice is checked: a row with no pixel darker than the Whitespace tolerance
 (0-50%, default 10%: how dark a pixel may be and still count as white) is
 empty, and each run of empty rows is shortened by the compression amount
 (taken out of its middle; 100% removes it completely). Rows with any dark
-pixel are never touched. The squeezed piece is shorter, so it may now fit
+pixel are never touched. Whitespace edge (0-10%, default 0) leaves that much
+of the page's width out of the check at both the left and the right, so a
+dark border or scanner shadow down the sides doesn't stop a row counting as empty. The squeezed piece is shorter, so it may now fit
 where the whole slice would have been cut off at the bottom of the page.
 
 Rotate source page turns the source pane's page upside down (and back), for a
@@ -388,19 +390,21 @@ def _render_clip(oid: int, page_no: int, rect: tuple[float, float, float, float]
 
 
 def find_blank_rows(page, rect: tuple[float, float, float, float], tolerance: float,
-                    scale: float = 2.0) -> list[tuple[float, float]]:
+                    edge: float = 0.0, scale: float = 2.0) -> list[tuple[float, float]]:
     """The y ranges (PDF points, within `rect`) of the runs of empty rows of pixels.
 
     A row is empty when no pixel in it is darker than `tolerance` (0 = only pure
-    white counts, 0.5 = anything at least half white does)."""
+    white counts, 0.5 = anything at least half white does). The fraction `edge`
+    of the width at each side is ignored (e.g. a black border on a scan)."""
     pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=pymupdf.Rect(*rect),
                           colorspace=pymupdf.csGRAY, alpha=False)
     samples, stride, width = pix.samples, pix.stride, pix.width
+    margin = min(round(width * edge), (width - 1) // 2)   # always leave at least one column
     threshold = 255 * (1 - tolerance)
     runs: list[tuple[float, float]] = []
     start = None
     for r in range(pix.height + 1):
-        blank = r < pix.height and min(samples[r * stride:r * stride + width]) >= threshold
+        blank = r < pix.height and min(samples[r * stride + margin:r * stride + width - margin]) >= threshold
         if blank and start is None:
             start = r
         elif not blank and start is not None:
@@ -1681,8 +1685,8 @@ class DocumentWidget(QWidget):
         planned = plan_chop(self._page_sizes, src[0], src[1], dst[0], flip=src[0][0] in self.flipped, rotate=True)
         return planned[0] if planned and self._chop_fits(planned[0]) else None
 
-    def _squeezed_chop(self, squeeze: float, tolerance: float,
-                       rotate: bool = False) -> tuple[Placement, tuple[Placement, ...]] | None:
+    def _squeezed_chop(self, squeeze: float, tolerance: float, rotate: bool = False,
+                       edge: float = 0.0) -> tuple[Placement, tuple[Placement, ...]] | None:
         """The chop with the source slice's whitespace squeezed out (see plan_chop),
         or None if that isn't possible or allowed."""
         src, dst = self.right_view.slice_range(), self.left_view.slice_range()
@@ -1696,7 +1700,7 @@ class DocumentWidget(QWidget):
         try:
             if self._src_doc is None:
                 self._src_doc = pymupdf.open(self.pdf_path)
-            blank = find_blank_rows(self._src_doc[page], (0.0, own[0], sw, own[1]), tolerance)
+            blank = find_blank_rows(self._src_doc[page], (0.0, own[0], sw, own[1]), tolerance, edge)
         except Exception as exc:
             print(f"Page {page + 1}: whitespace scan failed: {exc!r}", file=sys.stderr)
             return None
@@ -1764,14 +1768,15 @@ class DocumentWidget(QWidget):
         self.left_thumbs.remove_overlay(chop_id)
 
     def chop(self, animate: bool = True, squeeze: float = 0.0, tolerance: float = 0.1,
-             rotate: bool = False) -> None:
+             rotate: bool = False, edge: float = 0.0) -> None:
         """Copy the source slice onto the destination at its target position, and
         exclude the page it was taken from. The piece flies across first (input
         is frozen for the quarter of a second that takes).
 
         `squeeze` (0-1) shortens each run of empty rows of pixels in the slice by
         that fraction; `tolerance` (0-0.5) is how dark a pixel may be and still
-        count as empty. With `rotate` (Shift+Enter) the piece is pasted turned
+        count as empty; `edge` (0-0.1) is the fraction of the width at each side
+        that is ignored when looking. With `rotate` (Shift+Enter) the piece is pasted turned
         round 180 degrees."""
         if self._frozen:
             return
@@ -1787,7 +1792,7 @@ class DocumentWidget(QWidget):
         strips: tuple[Placement, ...] = ()
         if squeeze > 0:
             # (If squeezing makes it reach something the plain chop wouldn't, it isn't squeezed.)
-            squeezed = self._squeezed_chop(squeeze, tolerance, rotate)
+            squeezed = self._squeezed_chop(squeeze, tolerance, rotate, edge)
             if squeezed is not None:
                 placement, strips = squeezed
         rects = self._flight_rects(placement) if animate else None
@@ -2599,6 +2604,10 @@ class MainWindow(QMainWindow):
         self._tolerance_slider = self._add_slider(
             bar, "Whitespace tolerance", 50, 10,
             "How dark a pixel may be and still count as white when looking for blank stripes")
+        self._edge_slider = self._add_slider(
+            bar, "Whitespace edge", 10, 0,
+            "How much of the page's width to ignore at the left and at the right when looking for "
+            "blank stripes, e.g. to skip a dark border on a scan (10% here = 20% of the width in all)")
         bar.addSeparator()
         self._close_action = self._add_action(
             "Close", self.close_pdf, [],
@@ -2635,7 +2644,8 @@ class MainWindow(QMainWindow):
     def _chop(self, rotate: bool = False) -> None:
         if self.doc is not None:
             self.doc.chop(squeeze=self._squeeze_slider.value() / 100,
-                          tolerance=self._tolerance_slider.value() / 100, rotate=rotate)
+                          tolerance=self._tolerance_slider.value() / 100, rotate=rotate,
+                          edge=self._edge_slider.value() / 100)
 
     def _add_action(self, text: str, slot, shortcuts: list[QKeySequence], tip: str, icon: str,
                     shown: str | None = None) -> QAction:
