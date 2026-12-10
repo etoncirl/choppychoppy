@@ -105,7 +105,10 @@ destination and source panes are always the same width: there is no divider.
 
 Controls:
     Wheel / trackpad                                    scroll the pane under the mouse
-    Up / Down / PageUp / PageDown                       scroll both panes together
+    Up / Down                                           scroll both panes together
+    PageUp / PageDown                                   scroll the pane under the mouse a page at a time
+    Home                                                scroll the source to the destination's page
+    End                                                 scroll the destination to the source's page
     Right-button drag                                   scroll the pane
     Drag a ruler (right) / anywhere (left)               move the slice's edge(s)
 """
@@ -126,8 +129,8 @@ from pathlib import Path
 import pymupdf
 from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPoint, QPointF, QPropertyAnimation, QRect,
                             QRectF, QSize, Qt, QTimer, Signal)
-from PySide6.QtGui import (QAction, QColor, QFont, QFontMetricsF, QIcon, QImage, QKeySequence,
-                           QPainter, QPen, QPixmap, QPolygonF, QShortcut, QTransform)
+from PySide6.QtGui import (QAction, QColor, QCursor, QFont, QFontMetricsF, QIcon, QImage,
+                           QKeySequence, QPainter, QPen, QPixmap, QPolygonF, QShortcut, QTransform)
 from PySide6.QtWidgets import (
     QApplication,
     QLayoutItem,
@@ -997,10 +1000,29 @@ class PdfView(QGraphicsView):
         vbar = self.verticalScrollBar()
         vbar.setValue(vbar.value() + round(lines * 40 * k))
 
-    def scroll_screens(self, screens: float) -> None:
-        """Scroll by a number of screens (a little less, so some context stays)."""
-        vbar = self.verticalScrollBar()
-        vbar.setValue(vbar.value() + round(screens * 0.9 * self.viewport().height()))
+    def scroll_pages(self, step: int) -> None:
+        """Scroll to the top of the next (step > 0) or previous (step < 0)
+        visible page, so the page's top sits at the top of the view, as
+        scroll_to_page leaves it."""
+        if not self._tops or not self._has_visible():
+            return
+        view_top = self.mapToScene(0, 0).y()
+        # Where each visible page's top would put the view's top.
+        targets = [(self._tops[n] - MARGIN, n) for n, item in enumerate(self._items)
+                   if not item.hidden]
+        if step > 0:
+            page = next((n for t, n in targets if t > view_top + 0.5), None)
+        else:
+            page = next((n for t, n in reversed(targets) if t < view_top - 0.5), None)
+        if page is not None:
+            self.scroll_to_page(page)
+
+    def top_page(self) -> int | None:
+        """The page at the top of the view (ignoring the margin above a page
+        whose top is at the top of the view), or None if nothing is shown."""
+        if not self._tops or not self._has_visible():
+            return None
+        return self._page_at_scene_y(self.mapToScene(0, 0).y() + MARGIN + 1)
 
     def scroll_to_page(self, page: int) -> None:
         """Scroll so the top of `page` is at the top of the view."""
@@ -1646,14 +1668,27 @@ class DocumentWidget(QWidget):
         self.left_thumbs.page_jump.connect(self.left_view.scroll_to_page)
         self.right_thumbs.page_jump.connect(self.right_view.scroll_to_page)
 
-        # Up / Down / PageUp / PageDown scroll the destination and source together.
-        for key, scroll in ((Qt.Key.Key_Up, lambda v: v.scroll_lines(-1)),
-                            (Qt.Key.Key_Down, lambda v: v.scroll_lines(1)),
-                            (Qt.Key.Key_PageUp, lambda v: v.scroll_screens(-1)),
-                            (Qt.Key.Key_PageDown, lambda v: v.scroll_screens(1))):
+        # Up / Down scroll the destination and source together.
+        for key, lines in ((Qt.Key.Key_Up, -1), (Qt.Key.Key_Down, 1)):
             shortcut = QShortcut(QKeySequence(key), self)
             shortcut.activated.connect(
-                lambda scroll=scroll: [scroll(v) for v in (self.left_view, self.right_view)])
+                lambda lines=lines: [v.scroll_lines(lines) for v in (self.left_view, self.right_view)])
+
+        # PageUp / PageDown step the pane under the mouse (or its thumbnails) a
+        # whole page, leaving the page's top at the top of the view.
+        for key, step in ((Qt.Key.Key_PageUp, -1), (Qt.Key.Key_PageDown, 1)):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(
+                lambda step=step: (view := self._view_under_mouse()) is not None
+                and view.scroll_pages(step))
+
+        # Home brings the source to the destination's page; End the other way.
+        for key, src, dst in ((Qt.Key.Key_Home, self.left_view, self.right_view),
+                              (Qt.Key.Key_End, self.right_view, self.left_view)):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(
+                lambda src=src, dst=dst: (page := src.top_page()) is not None
+                and dst.scroll_to_page(page))
 
         # The destination and source columns are always the same width (there is
         # deliberately no draggable divider between them).
@@ -1678,6 +1713,17 @@ class DocumentWidget(QWidget):
         self._legacy_state_path = pdf.with_suffix(".json")   # the earlier naming
         self._pdf_name = Path(pdf_path).name
         self._load_state()
+
+    def _view_under_mouse(self) -> PdfView | None:
+        """The main pane the mouse is over, counting each pane's thumbnail
+        column as part of it; None if the mouse is over neither."""
+        pos = QCursor.pos()
+        for widgets, view in (((self.left_thumbs, self.left_view), self.left_view),
+                              ((self.right_thumbs, self.right_view), self.right_view)):
+            for w in widgets:
+                if w.isVisible() and w.rect().contains(w.mapFromGlobal(pos)):
+                    return view
+        return None
 
     def _balance_columns(self) -> None:
         """Keep the destination and source exactly the same width: if the space
