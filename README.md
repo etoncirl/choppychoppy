@@ -99,6 +99,7 @@ When a chop isn't allowed, the cursor changes to a "forbidden" sign.
 | Clear page annotations | | Remove the captions on the destination page |
 | Reset source page | | Undo all chops from (and any discard of) the source page |
 | Reset all pages | | Clear everything (asks first) |
+| Script length | | How many pages each script has (1–100); used by Shift + Page Down |
 | Close | | Close the PDF (your progress is already saved) |
 
 Every reset can be undone.
@@ -108,7 +109,11 @@ Every reset can be undone.
 | Input | Action |
 |---|---|
 | Mouse wheel / trackpad | Scroll the pane under the pointer |
-| Up / Down / Page Up / Page Down | Scroll both panes together |
+| Up / Down | Scroll both panes together |
+| Page Up / Page Down | Scroll the pane under the pointer one whole page, with the page's top at the top of the pane |
+| Shift + Page Up / Page Down | The same, but script length − 1 pages at a time (e.g. from a script's first page to its last) |
+| Home | Scroll the destination to the source's page |
+| End | Scroll the source to the destination's page |
 | Right-button drag | Scroll the pane by dragging the page |
 
 Zooming is turned off on purpose, because pages always fit the pane width.
