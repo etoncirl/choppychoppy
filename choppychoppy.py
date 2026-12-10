@@ -73,7 +73,8 @@ are on the same page.
 
 The state (discarded pages and chops) is saved after every change to a JSON
 file next to the PDF (exam.pdf -> exam [CHOPPING IN PROGRESS].json) and reloaded when the PDF is next
-opened, along with where each pane was scrolled to when the window closed.
+opened, along with where each pane was scrolled to when the window closed
+and the script length.
 No shading or other preview markings are part of it.
 
 Export writes a new PDF (default name "exam [CHOPPED].pdf"): every page that
@@ -107,9 +108,10 @@ Controls:
     Wheel / trackpad                                    scroll the pane under the mouse
     Up / Down                                           scroll both panes together
     PageUp / PageDown                                   scroll the pane under the mouse a page at a time
-    Shift + PageUp / PageDown                           the same, script length - 1 pages at a time
+    Shift + PageUp / PageDown                           the same, a whole script (script length pages) at a time
     Home                                                scroll the destination to the source's page
     End                                                 scroll the source to the destination's page
+    Previous / Next script (toolbar)                    scroll both panes a whole script
     Right-button drag                                   scroll the pane
     Drag a ruler (right) / anywhere (left)               move the slice's edge(s)
 """
@@ -1679,13 +1681,14 @@ class DocumentWidget(QWidget):
 
         # PageUp / PageDown step the pane under the mouse (or its thumbnails) a
         # whole page, leaving the page's top at the top of the view. With Shift
-        # they step script_length - 1 pages (set from the toolbar), e.g. from
-        # one script's first page to its last.
+        # they step script_length pages (set from the toolbar), e.g. from one
+        # script's first page to the next one's.
         self.script_length = 1
+        self.script_length_saved = False   # whether the saved file had one
         shift = Qt.KeyboardModifier.ShiftModifier
         for key, step in ((Qt.Key.Key_PageUp, lambda: -1), (Qt.Key.Key_PageDown, lambda: 1),
-                          (shift | Qt.Key.Key_PageUp, lambda: 1 - self.script_length),
-                          (shift | Qt.Key.Key_PageDown, lambda: self.script_length - 1)):
+                          (shift | Qt.Key.Key_PageUp, lambda: -self.script_length),
+                          (shift | Qt.Key.Key_PageDown, lambda: self.script_length)):
             shortcut = QShortcut(QKeySequence(key), self)
             shortcut.activated.connect(
                 lambda step=step: (view := self._view_under_mouse()) is not None
@@ -1722,6 +1725,17 @@ class DocumentWidget(QWidget):
         self._legacy_state_path = pdf.with_suffix(".json")   # the earlier naming
         self._pdf_name = Path(pdf_path).name
         self._load_state()
+
+    def jump_scripts(self, scripts: int) -> None:
+        """Scroll both panes `scripts` whole scripts down (or up, if negative)."""
+        for view in (self.left_view, self.right_view):
+            view.scroll_pages(scripts * self.script_length)
+
+    def set_script_length(self, pages: int) -> None:
+        """Set the script length (from the toolbar) and save it with the state."""
+        if pages != self.script_length:
+            self.script_length = pages
+            self._save_state()
 
     def _view_under_mouse(self) -> PdfView | None:
         """The main pane the mouse is over, counting each pane's thumbnail
@@ -2217,6 +2231,7 @@ class DocumentWidget(QWidget):
             "annotations": [{"id": a.id, "page": a.page, "rect": list(a.rect), "text": a.text}
                             for a in self.annotations],
             "view": self._view_state(),   # where each pane is scrolled to
+            "script_length": self.script_length,   # pages per script (Shift + PageDown)
             "chops": [                 # rects are [x0, y0, x1, y1] in PDF points
                 {"id": c.id,
                  "src_page": c.placement.src_page, "src_rect": list(c.placement.src_rect),
@@ -2280,6 +2295,12 @@ class DocumentWidget(QWidget):
             return False
         view = state.get("view")
         self._saved_view = view if isinstance(view, dict) else {}
+        # (A missing or unusable script length is just left to the toolbar.)
+        try:
+            self.script_length = min(max(int(state["script_length"]), 1), 100)
+            self.script_length_saved = True
+        except (KeyError, ValueError, TypeError):
+            pass
         self.red = red
         self.flipped = flipped
         self.annotations = annotations
@@ -2450,6 +2471,13 @@ def toolbar_icon(kind: str) -> QIcon:
     elif kind == "restore": # a circular arrow
         painter.drawArc(QRectF(5, 5, 14, 14), 30 * 16, 300 * 16)
         line((18.1, 3.8), (18.06, 8.5), (13.6, 8.3))
+    elif kind in ("prev_script", "next_script"):   # an arrow up (or down) to a bar
+        if kind == "next_script":
+            painter.translate(0, 24)
+            painter.scale(1, -1)
+        line((5, 4), (19, 4))
+        line((12, 20), (12, 8))
+        line((7, 13), (12, 8), (17, 13))
     elif kind == "undo":    # a curved arrow
         line((5, 9), (13, 9))
         painter.drawArc(QRectF(8, 9, 10, 10), 90 * 16, -180 * 16)
@@ -2742,10 +2770,16 @@ class MainWindow(QMainWindow):
         self._script_box = self._add_spin_box(
             bar, "Script length", 1, 100, 1,
             "How many pages each script has (1-100). Shift + PageDown jumps the pane under the "
-            "mouse this many pages less one, e.g. from a script's first page to its last; "
+            "mouse this many pages, e.g. from a script's first page to the next script's; "
             "Shift + PageUp jumps back the same")
         self._script_box.valueChanged.connect(
-            lambda n: self.doc is not None and setattr(self.doc, "script_length", n))
+            lambda n: self.doc is not None and self.doc.set_script_length(n))
+        self._prev_script_action = self._add_action(
+            "Previous script", lambda: self.doc and self.doc.jump_scripts(-1), [],
+            "Scroll both panes back by the script length", "prev_script")
+        self._next_script_action = self._add_action(
+            "Next script", lambda: self.doc and self.doc.jump_scripts(1), [],
+            "Scroll both panes on by the script length", "next_script")
         bar.addSeparator()
         self._close_action = self._add_action(
             "Close", self.close_pdf, [],
@@ -2788,6 +2822,9 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(6, 0, 6, 0)
         row.setSpacing(4)
         spin = ToolbarSpinBox()
+        # Focus only when clicked: never on its own when the window opens, or
+        # Up / Down would change the number instead of scrolling.
+        spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         spin.setRange(minimum, maximum)
         spin.setValue(value)
         row.addWidget(QLabel(f"{text}:"))
@@ -2827,6 +2864,8 @@ class MainWindow(QMainWindow):
         has_doc = doc is not None
         self._close_action.setEnabled(has_doc)
         self._export_action.setEnabled(has_doc)
+        self._prev_script_action.setEnabled(has_doc)
+        self._next_script_action.setEnabled(has_doc)
         self._chop_action.setEnabled(has_doc and doc.can_chop())
         self._chop_rotated_action.setEnabled(has_doc and doc.can_chop())
         self._discard_action.setEnabled(has_doc and doc.can_discard())
@@ -2946,7 +2985,12 @@ class MainWindow(QMainWindow):
             return False
         self._close_doc()
         self.doc = DocumentWidget(path, sizes)
-        self.doc.script_length = self._script_box.value()
+        # The PDF's saved script length goes on the toolbar; with none saved,
+        # it takes on whatever the toolbar shows.
+        if self.doc.script_length_saved:
+            self._script_box.setValue(self.doc.script_length)
+        else:
+            self.doc.script_length = self._script_box.value()
         self._set_body(self.doc)
         self.setWindowTitle(f"{APP_NAME} - {Path(path).name} ({len(sizes)} pages)")
         self.doc.state_changed.connect(self._refresh_actions)

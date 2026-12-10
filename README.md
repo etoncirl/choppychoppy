@@ -99,7 +99,8 @@ When a chop isn't allowed, the cursor changes to a "forbidden" sign.
 | Clear page annotations | | Remove the captions on the destination page |
 | Reset source page | | Undo all chops from (and any discard of) the source page |
 | Reset all pages | | Clear everything (asks first) |
-| Script length | | How many pages each script has (1–100); used by Shift + Page Down |
+| Script length | | How many pages each script has (1–100); used by Shift + Page Down and the script buttons |
+| Previous script / Next script | | Scroll both panes back or on by the script length |
 | Close | | Close the PDF (your progress is already saved) |
 
 Every reset can be undone.
@@ -111,7 +112,7 @@ Every reset can be undone.
 | Mouse wheel / trackpad | Scroll the pane under the pointer |
 | Up / Down | Scroll both panes together |
 | Page Up / Page Down | Scroll the pane under the pointer one whole page, with the page's top at the top of the pane |
-| Shift + Page Up / Page Down | The same, but script length − 1 pages at a time (e.g. from a script's first page to its last) |
+| Shift + Page Up / Page Down | The same, but a whole script (script length pages) at a time, e.g. from a script's first page to the next one's |
 | Home | Scroll the destination to the source's page |
 | End | Scroll the source to the destination's page |
 | Right-button drag | Scroll the pane by dragging the page |
@@ -126,7 +127,7 @@ Zooming is turned off on purpose, because pages always fit the pane width.
 document.pdf  →  document [CHOPPING IN PROGRESS].json
 ```
 
-When you open the same PDF again, your chops, discards, captions and scroll positions all come back. The original PDF is never changed.
+When you open the same PDF again, your chops, discards, captions, scroll positions and script length all come back. The original PDF is never changed.
 
 **Export** writes a new PDF, by default `document [CHOPPED].pdf`. It contains every page that wasn't discarded or chopped from, in order, with the chops pasted in.
 
