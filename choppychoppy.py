@@ -73,7 +73,8 @@ are on the same page.
 
 The state (discarded pages and chops) is saved after every change to a JSON
 file next to the PDF (exam.pdf -> exam [CHOPPING IN PROGRESS].json) and reloaded when the PDF is next
-opened, along with where each pane was scrolled to when the window closed.
+opened, along with where each pane was scrolled to when the window closed
+and the script length.
 No shading or other preview markings are part of it.
 
 Export writes a new PDF (default name "exam [CHOPPED].pdf"): every page that
@@ -105,7 +106,12 @@ destination and source panes are always the same width: there is no divider.
 
 Controls:
     Wheel / trackpad                                    scroll the pane under the mouse
-    Up / Down / PageUp / PageDown                       scroll both panes together
+    Up / Down                                           scroll both panes together
+    PageUp / PageDown                                   scroll the pane under the mouse a page at a time
+    Shift + PageUp / PageDown                           the same, a whole script (script length pages) at a time
+    Home                                                scroll the destination to the source's page
+    End                                                 scroll the source to the destination's page
+    Previous / Next script (toolbar)                    scroll both panes a whole script
     Right-button drag                                   scroll the pane
     Drag a ruler (right) / anywhere (left)               move the slice's edge(s)
 """
@@ -126,8 +132,8 @@ from pathlib import Path
 import pymupdf
 from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPoint, QPointF, QPropertyAnimation, QRect,
                             QRectF, QSize, Qt, QTimer, Signal)
-from PySide6.QtGui import (QAction, QColor, QFont, QFontMetricsF, QIcon, QImage, QKeySequence,
-                           QPainter, QPen, QPixmap, QPolygonF, QShortcut, QTransform)
+from PySide6.QtGui import (QAction, QColor, QCursor, QFont, QFontMetricsF, QIcon, QImage,
+                           QKeySequence, QPainter, QPen, QPixmap, QPolygonF, QShortcut, QTransform)
 from PySide6.QtWidgets import (
     QApplication,
     QLayoutItem,
@@ -144,6 +150,7 @@ from PySide6.QtWidgets import (
     QProgressDialog,
     QMainWindow,
     QSizePolicy,
+    QSpinBox,
     QLayout,
     QToolButton,
     QVBoxLayout,
@@ -1011,10 +1018,30 @@ class PdfView(QGraphicsView):
         vbar = self.verticalScrollBar()
         vbar.setValue(vbar.value() + round(lines * 40 * k))
 
-    def scroll_screens(self, screens: float) -> None:
-        """Scroll by a number of screens (a little less, so some context stays)."""
-        vbar = self.verticalScrollBar()
-        vbar.setValue(vbar.value() + round(screens * 0.9 * self.viewport().height()))
+    def scroll_pages(self, step: int) -> None:
+        """Scroll `step` visible pages down (or up, if negative), so the page
+        landed on has its top at the top of the view, as scroll_to_page leaves
+        it. From partway down a page, one step up is that page's own top. It
+        stops at the first or last page if there aren't that many."""
+        if step == 0 or not self._tops or not self._has_visible():
+            return
+        view_top = self.mapToScene(0, 0).y()
+        # Where each visible page's top would put the view's top.
+        targets = [(self._tops[n] - MARGIN, n) for n, item in enumerate(self._items)
+                   if not item.hidden]
+        if step > 0:
+            ahead = [n for t, n in targets if t > view_top + 0.5]
+        else:
+            ahead = [n for t, n in reversed(targets) if t < view_top - 0.5]
+        if ahead:
+            self.scroll_to_page(ahead[min(abs(step), len(ahead)) - 1])
+
+    def top_page(self) -> int | None:
+        """The page at the top of the view (ignoring the margin above a page
+        whose top is at the top of the view), or None if nothing is shown."""
+        if not self._tops or not self._has_visible():
+            return None
+        return self._page_at_scene_y(self.mapToScene(0, 0).y() + MARGIN + 1)
 
     def scroll_to_page(self, page: int) -> None:
         """Scroll so the top of `page` is at the top of the view."""
@@ -1660,14 +1687,34 @@ class DocumentWidget(QWidget):
         self.left_thumbs.page_jump.connect(self.left_view.scroll_to_page)
         self.right_thumbs.page_jump.connect(self.right_view.scroll_to_page)
 
-        # Up / Down / PageUp / PageDown scroll the destination and source together.
-        for key, scroll in ((Qt.Key.Key_Up, lambda v: v.scroll_lines(-1)),
-                            (Qt.Key.Key_Down, lambda v: v.scroll_lines(1)),
-                            (Qt.Key.Key_PageUp, lambda v: v.scroll_screens(-1)),
-                            (Qt.Key.Key_PageDown, lambda v: v.scroll_screens(1))):
+        # Up / Down scroll the destination and source together.
+        for key, lines in ((Qt.Key.Key_Up, -1), (Qt.Key.Key_Down, 1)):
             shortcut = QShortcut(QKeySequence(key), self)
             shortcut.activated.connect(
-                lambda scroll=scroll: [scroll(v) for v in (self.left_view, self.right_view)])
+                lambda lines=lines: [v.scroll_lines(lines) for v in (self.left_view, self.right_view)])
+
+        # PageUp / PageDown step the pane under the mouse (or its thumbnails) a
+        # whole page, leaving the page's top at the top of the view. With Shift
+        # they step script_length pages (set from the toolbar), e.g. from one
+        # script's first page to the next one's.
+        self.script_length = 1
+        self.script_length_saved = False   # whether the saved file had one
+        shift = Qt.KeyboardModifier.ShiftModifier
+        for key, step in ((Qt.Key.Key_PageUp, lambda: -1), (Qt.Key.Key_PageDown, lambda: 1),
+                          (shift | Qt.Key.Key_PageUp, lambda: -self.script_length),
+                          (shift | Qt.Key.Key_PageDown, lambda: self.script_length)):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(
+                lambda step=step: (view := self._view_under_mouse()) is not None
+                and view.scroll_pages(step()))
+
+        # Home brings the destination to the source's page; End the other way.
+        for key, src, dst in ((Qt.Key.Key_Home, self.right_view, self.left_view),
+                              (Qt.Key.Key_End, self.left_view, self.right_view)):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(
+                lambda src=src, dst=dst: (page := src.top_page()) is not None
+                and dst.scroll_to_page(page))
 
         # The destination and source columns are always the same width (there is
         # deliberately no draggable divider between them).
@@ -1692,6 +1739,28 @@ class DocumentWidget(QWidget):
         self._legacy_state_path = pdf.with_suffix(".json")   # the earlier naming
         self._pdf_name = Path(pdf_path).name
         self._load_state()
+
+    def jump_scripts(self, scripts: int) -> None:
+        """Scroll both panes `scripts` whole scripts down (or up, if negative)."""
+        for view in (self.left_view, self.right_view):
+            view.scroll_pages(scripts * self.script_length)
+
+    def set_script_length(self, pages: int) -> None:
+        """Set the script length (from the toolbar) and save it with the state."""
+        if pages != self.script_length:
+            self.script_length = pages
+            self._save_state()
+
+    def _view_under_mouse(self) -> PdfView | None:
+        """The main pane the mouse is over, counting each pane's thumbnail
+        column as part of it; None if the mouse is over neither."""
+        pos = QCursor.pos()
+        for widgets, view in (((self.left_thumbs, self.left_view), self.left_view),
+                              ((self.right_thumbs, self.right_view), self.right_view)):
+            for w in widgets:
+                if w.isVisible() and w.rect().contains(w.mapFromGlobal(pos)):
+                    return view
+        return None
 
     def _balance_columns(self) -> None:
         """Keep the destination and source exactly the same width: if the space
@@ -2176,6 +2245,7 @@ class DocumentWidget(QWidget):
             "annotations": [{"id": a.id, "page": a.page, "rect": list(a.rect), "text": a.text}
                             for a in self.annotations],
             "view": self._view_state(),   # where each pane is scrolled to
+            "script_length": self.script_length,   # pages per script (Shift + PageDown)
             "chops": [                 # rects are [x0, y0, x1, y1] in PDF points
                 {"id": c.id,
                  "src_page": c.placement.src_page, "src_rect": list(c.placement.src_rect),
@@ -2239,6 +2309,12 @@ class DocumentWidget(QWidget):
             return False
         view = state.get("view")
         self._saved_view = view if isinstance(view, dict) else {}
+        # (A missing or unusable script length is just left to the toolbar.)
+        try:
+            self.script_length = min(max(int(state["script_length"]), 1), 100)
+            self.script_length_saved = True
+        except (KeyError, ValueError, TypeError):
+            pass
         self.red = red
         self.flipped = flipped
         self.annotations = annotations
@@ -2409,6 +2485,13 @@ def toolbar_icon(kind: str) -> QIcon:
     elif kind == "restore": # a circular arrow
         painter.drawArc(QRectF(5, 5, 14, 14), 30 * 16, 300 * 16)
         line((18.1, 3.8), (18.06, 8.5), (13.6, 8.3))
+    elif kind in ("prev_script", "next_script"):   # an arrow up (or down) to a bar
+        if kind == "next_script":
+            painter.translate(0, 24)
+            painter.scale(1, -1)
+        line((5, 4), (19, 4))
+        line((12, 20), (12, 8))
+        line((7, 13), (12, 8), (17, 13))
     elif kind == "undo":    # a curved arrow
         line((5, 9), (13, 9))
         painter.drawArc(QRectF(8, 9, 10, 10), 90 * 16, -180 * 16)
@@ -2537,6 +2620,34 @@ class FlowLayout(QLayout):
                 x += hint.width() + gap
             y += height + gap
         return (y - gap if lines else y) - rect.top() + m.bottom()
+
+
+class ToolbarSpinBox(QSpinBox):
+    """A spin box that gives the keyboard back to the document when done with.
+
+    While you're typing in it, Up / Down and Enter go to the box (not to
+    scrolling and chopping); Enter or Escape then hands the focus back, as
+    does clicking its arrows, so the keys go on working as usual."""
+
+    _KEYS = (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Return, Qt.Key.Key_Enter,
+             Qt.Key.Key_Escape)
+
+    def event(self, event) -> bool:
+        if event.type() == QEvent.Type.ShortcutOverride and event.key() in self._KEYS:
+            event.accept()   # the window's shortcuts for these keys stand aside
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event) -> None:
+        super().keyPressEvent(event)
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape):
+            event.accept()   # (or Enter would carry on up and could chop)
+            self.clearFocus()
+
+    def mouseReleaseEvent(self, event) -> None:
+        super().mouseReleaseEvent(event)
+        if not self.lineEdit().geometry().contains(event.position().toPoint()):
+            self.clearFocus()   # an arrow was clicked, not the number
 
 
 class FlowToolBar(QWidget):
@@ -2670,6 +2781,20 @@ class MainWindow(QMainWindow):
             "How much of the page's width to ignore at the left and at the right when looking for "
             "blank stripes, e.g. to skip a dark border on a scan (10% here = 20% of the width in all)")
         bar.addSeparator()
+        self._script_box = self._add_spin_box(
+            bar, "Script length", 1, 100, 1,
+            "How many pages each script has (1-100). Shift + PageDown jumps the pane under the "
+            "mouse this many pages, e.g. from a script's first page to the next script's; "
+            "Shift + PageUp jumps back the same")
+        self._script_box.valueChanged.connect(
+            lambda n: self.doc is not None and self.doc.set_script_length(n))
+        self._prev_script_action = self._add_action(
+            "Previous script", lambda: self.doc and self.doc.jump_scripts(-1), [],
+            "Scroll both panes back by the script length", "prev_script")
+        self._next_script_action = self._add_action(
+            "Next script", lambda: self.doc and self.doc.jump_scripts(1), [],
+            "Scroll both panes on by the script length", "next_script")
+        bar.addSeparator()
         self._close_action = self._add_action(
             "Close", self.close_pdf, [],
             "Close this PDF (progress is already saved)", "close")
@@ -2702,6 +2827,26 @@ class MainWindow(QMainWindow):
         bar.addWidget(box)
         return slider
 
+    def _add_spin_box(self, bar: FlowToolBar, text: str, minimum: int, maximum: int, value: int,
+                      tip: str) -> QSpinBox:
+        """A labelled number box on the toolbar, with up / down arrows."""
+        box = QWidget()
+        box.setToolTip(tip)
+        row = QHBoxLayout(box)
+        row.setContentsMargins(6, 0, 6, 0)
+        row.setSpacing(4)
+        spin = ToolbarSpinBox()
+        # Focus only when clicked: never on its own when the window opens, or
+        # Up / Down would change the number instead of scrolling.
+        spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        spin.setRange(minimum, maximum)
+        spin.setValue(value)
+        row.addWidget(QLabel(f"{text}:"))
+        row.addWidget(spin)
+        box.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        bar.addWidget(box)
+        return spin
+
     def _chop(self, rotate: bool = False) -> None:
         if self.doc is not None:
             self.doc.chop(squeeze=self._squeeze_slider.value() / 100,
@@ -2733,6 +2878,8 @@ class MainWindow(QMainWindow):
         has_doc = doc is not None
         self._close_action.setEnabled(has_doc)
         self._export_action.setEnabled(has_doc)
+        self._prev_script_action.setEnabled(has_doc)
+        self._next_script_action.setEnabled(has_doc)
         self._chop_action.setEnabled(has_doc and doc.can_chop())
         self._chop_rotated_action.setEnabled(has_doc and doc.can_chop())
         self._discard_action.setEnabled(has_doc and doc.can_discard())
@@ -2852,6 +2999,12 @@ class MainWindow(QMainWindow):
             return False
         self._close_doc()
         self.doc = DocumentWidget(path, sizes)
+        # The PDF's saved script length goes on the toolbar; with none saved,
+        # it takes on whatever the toolbar shows.
+        if self.doc.script_length_saved:
+            self._script_box.setValue(self.doc.script_length)
+        else:
+            self.doc.script_length = self._script_box.value()
         self._set_body(self.doc)
         self.setWindowTitle(f"{APP_NAME} - {Path(path).name} ({len(sizes)} pages)")
         self.doc.state_changed.connect(self._refresh_actions)
