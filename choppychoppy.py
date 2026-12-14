@@ -158,6 +158,7 @@ APP_NAME = "ChoppyChoppy, by SFB"
 PAGE_GAP = 12                    # vertical gap between pages (screen px)
 MARGIN = 16                      # space around the page column (screen px)
 MAX_RENDER_PIXELS = 24_000_000   # cap per rendered page (~72 MB as RGB)
+SCAN_MIN_COVERAGE = 0.8          # share of the page an image must cover to count as its scan
 RULER_GRAB_PX = 6                # how close (screen px) the mouse must be to grab a ruler
 THUMBS_VISIBLE = 7               # pages that fit vertically in a thumbnail column
 THUMB_COLUMN_WIDTH = 100         # initial width of a thumbnail column (screen px)
@@ -259,12 +260,25 @@ def _tidy_jpeg(jpeg: bytes, density: tuple[int, int, int] | None) -> bytes:
 
 
 def _scan_info(doc, page) -> ScanInfo:
-    """Resolution, colour setting and density of the scan filling a page."""
-    images = page.get_images(full=True)
-    if not images:
-        return ScanInfo(300 / 72, 3, None, None, None, 80, None)
-    xref, _, w, h, *_ = images[0]
+    """Resolution, colour setting and density of the scan filling a page.
+
+    Only an image covering most of the page counts as its scan. A page without
+    one (e.g. a born-digital page with just a logo or two) gets the defaults:
+    rendered whole at 300 dpi in colour."""
     box = page.mediabox
+    scan = None
+    for image in page.get_images(full=True):
+        try:
+            bbox = page.get_image_bbox(image)
+        except Exception:
+            continue
+        if (bbox.is_valid and not bbox.is_empty and not bbox.is_infinite
+                and bbox.width * bbox.height >= SCAN_MIN_COVERAGE * box.width * box.height):
+            scan = image
+            break
+    if scan is None:
+        return ScanInfo(300 / 72, 3, None, None, None, 80, None)
+    xref, _, w, h, *_ = scan
     scale = max(w, h) / max(box.width, box.height)
     scale = min(scale, math.sqrt(MAX_RENDER_PIXELS * 2 / (box.width * box.height)))
     info = doc.extract_image(xref)
@@ -275,7 +289,7 @@ def _scan_info(doc, page) -> ScanInfo:
                     _jfif_density(info["image"]) if info["ext"] in ("jpeg", "jpg") else None,
                     (w, h),
                     _jpeg_quality(info["image"]) if info["ext"] in ("jpeg", "jpg") else 80,
-                    page.get_image_bbox(images[0]))
+                    bbox)
 
 
 def export_pdf(src_path: str, out_path: str, kept: list[int],
